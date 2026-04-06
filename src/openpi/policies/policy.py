@@ -64,8 +64,26 @@ class Policy(BasePolicy):
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
 
+    def _get_action_shape(self) -> tuple[int, int]:
+        action_horizon = getattr(self._model, "action_horizon", None)
+        action_dim = getattr(self._model, "action_dim", None)
+        if action_horizon is not None and action_dim is not None:
+            return int(action_horizon), int(action_dim)
+
+        config = getattr(self._model, "config", None)
+        if config is not None:
+            return int(config.action_horizon), int(config.action_dim)
+
+        raise AttributeError("Could not determine model action_horizon/action_dim.")
+
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(
+        self,
+        obs: dict,
+        *,
+        noise: np.ndarray | None = None,
+        return_used_noise: bool = False,
+    ) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -80,12 +98,34 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        used_noise = None
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 
             if noise.ndim == 2:  # If noise is (action_horizon, action_dim), add batch dimension
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
+            used_noise = noise
+        elif return_used_noise:
+            action_horizon, action_dim = self._get_action_shape()
+            batch_size = int(inputs["state"].shape[0])
+            if self._is_pytorch_model:
+                if hasattr(self._model, "sample_noise"):
+                    used_noise = self._model.sample_noise(
+                        (batch_size, action_horizon, action_dim),
+                        sample_rng_or_pytorch_device,
+                    )
+                else:
+                    used_noise = torch.randn(
+                        (batch_size, action_horizon, action_dim),
+                        device=sample_rng_or_pytorch_device,
+                    )
+            else:
+                used_noise = jax.random.normal(
+                    sample_rng_or_pytorch_device,
+                    (batch_size, action_horizon, action_dim),
+                )
+            sample_kwargs["noise"] = used_noise
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
@@ -93,6 +133,8 @@ class Policy(BasePolicy):
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
+        if return_used_noise and used_noise is not None:
+            outputs["used_noise"] = used_noise
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
