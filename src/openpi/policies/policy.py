@@ -48,6 +48,8 @@ class Policy(BasePolicy):
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
         """
         self._model = model
+        self._input_transforms = tuple(transforms)
+        self._output_transforms = tuple(output_transforms)
         self._input_transform = _transforms.compose(transforms)
         self._output_transform = _transforms.compose(output_transforms)
         self._sample_kwargs = sample_kwargs or {}
@@ -76,6 +78,49 @@ class Policy(BasePolicy):
 
         raise AttributeError("Could not determine model action_horizon/action_dim.")
 
+    def _find_output_transform(self, transform_cls: type) -> Any | None:
+        for transform in self._output_transforms:
+            if isinstance(transform, transform_cls):
+                return transform
+        return None
+
+    def _to_backend_tree(self, value: Any):
+        if isinstance(value, dict):
+            return {k: self._to_backend_tree(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._to_backend_tree(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(self._to_backend_tree(v) for v in value)
+        if isinstance(value, np.ndarray):
+            if self._is_pytorch_model:
+                return torch.from_numpy(value).to(self._pytorch_device)
+            return jnp.asarray(value)
+        return value
+
+    def encode_delta_actions_for_model(self, delta_actions: np.ndarray) -> np.ndarray:
+        delta_actions = np.asarray(delta_actions, dtype=np.float32)
+        if delta_actions.ndim == 1:
+            delta_actions = delta_actions[None, :]
+
+        unnormalize = self._find_output_transform(_transforms.Unnormalize)
+        if unnormalize is not None and getattr(unnormalize, "norm_stats", None) is not None:
+            action_stats = unnormalize.norm_stats.get("actions")
+            if action_stats is not None:
+                if unnormalize.use_quantiles:
+                    q01 = np.asarray(action_stats.q01[..., : delta_actions.shape[-1]], dtype=np.float32)
+                    q99 = np.asarray(action_stats.q99[..., : delta_actions.shape[-1]], dtype=np.float32)
+                    delta_actions = delta_actions * 2.0 / (q99 - q01 + 1e-6)
+                else:
+                    std = np.asarray(action_stats.std[..., : delta_actions.shape[-1]], dtype=np.float32)
+                    delta_actions = delta_actions / (std + 1e-6)
+
+        _, action_dim = self._get_action_shape()
+        if delta_actions.shape[-1] < action_dim:
+            padded = np.zeros(delta_actions.shape[:-1] + (action_dim,), dtype=np.float32)
+            padded[..., : delta_actions.shape[-1]] = delta_actions
+            delta_actions = padded
+        return delta_actions
+
     @override
     def infer(
         self,
@@ -83,6 +128,7 @@ class Policy(BasePolicy):
         *,
         noise: np.ndarray | None = None,
         return_used_noise: bool = False,
+        steering: dict[str, Any] | None = None,
     ) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
@@ -126,6 +172,8 @@ class Policy(BasePolicy):
                     (batch_size, action_horizon, action_dim),
                 )
             sample_kwargs["noise"] = used_noise
+        if steering is not None and self._is_pytorch_model:
+            sample_kwargs["steering"] = self._to_backend_tree(steering)
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()

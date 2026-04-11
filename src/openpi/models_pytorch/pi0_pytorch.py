@@ -373,7 +373,61 @@ class PI0Pytorch(nn.Module):
         return F.mse_loss(u_t, v_t, reduction="none")
 
     @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
+    def _prepare_gfam_residual(self, steering, batch_size: int, device) -> Tensor | None:
+        if steering is None:
+            return None
+
+        delta_action = steering.get("delta_action_internal")
+        if delta_action is None:
+            return None
+
+        if not torch.is_tensor(delta_action):
+            delta_action = torch.as_tensor(delta_action, dtype=torch.float32, device=device)
+        else:
+            delta_action = delta_action.to(device=device, dtype=torch.float32)
+
+        if delta_action.ndim == 1:
+            delta_action = delta_action.unsqueeze(0)
+        if delta_action.shape[0] == 1 and batch_size > 1:
+            delta_action = delta_action.expand(batch_size, -1)
+
+        residual = torch.zeros(
+            (batch_size, self.config.action_horizon, self.config.action_dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        beta = float(steering.get("horizon_decay_beta", 2.0))
+        horizon_idx = torch.arange(self.config.action_horizon, dtype=torch.float32, device=device)
+        if self.config.action_horizon > 1:
+            horizon_idx = horizon_idx / float(self.config.action_horizon - 1)
+        horizon_weights = torch.exp(-beta * horizon_idx)
+        residual[:, :, : delta_action.shape[-1]] = horizon_weights[None, :, None] * delta_action[:, None, :]
+        if delta_action.shape[-1] > 7:
+            residual[:, :, 7:] = 0.0
+        return residual
+
+    def _gfam_lambda(self, time, steering, device) -> Tensor:
+        if steering is None:
+            return torch.tensor(0.0, dtype=torch.float32, device=device)
+
+        lambda_max = float(steering.get("lambda_max", 0.0))
+        cutoff = float(steering.get("ode_time_cutoff", 0.25))
+        schedule = str(steering.get("ode_schedule", "cosine_decay"))
+        cutoff = min(max(cutoff, 0.0), 1.0)
+        time_value = float(time.item()) if torch.is_tensor(time) else float(time)
+
+        if time_value <= cutoff or lambda_max <= 0.0:
+            return torch.tensor(0.0, dtype=torch.float32, device=device)
+        if schedule == "early_stop":
+            return torch.tensor(lambda_max, dtype=torch.float32, device=device)
+
+        denom = max(1.0 - cutoff, 1e-6)
+        s = min(max((time_value - cutoff) / denom, 0.0), 1.0)
+        value = lambda_max * 0.5 * (1.0 - math.cos(math.pi * s))
+        return torch.tensor(value, dtype=torch.float32, device=device)
+
+    @torch.no_grad()
+    def sample_actions(self, device, observation, noise=None, num_steps=10, steering=None) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         bsize = observation.state.shape[0]
         if noise is None:
@@ -400,6 +454,7 @@ class PI0Pytorch(nn.Module):
 
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
+        gfam_residual = self._prepare_gfam_residual(steering, bsize, device)
 
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
@@ -412,6 +467,13 @@ class PI0Pytorch(nn.Module):
                 x_t,
                 expanded_time,
             )
+            if gfam_residual is not None:
+                lambda_t = self._gfam_lambda(time, steering, device)
+                if float(lambda_t.item()) > 0.0:
+                    # The model predicts dx/dt = noise - action and sampling
+                    # integrates backward in time, so a positive action-space
+                    # residual must be subtracted from the velocity field.
+                    v_t = v_t - lambda_t * gfam_residual
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
